@@ -1,0 +1,1 @@
+﻿RunUtc,DatasetRows,BatchSize,Repetition,CommittedRows,CommittedBatches,TransferSeconds,RowsPerSecond,VerifySeconds,Verification,TransferPeakMiB,VerifyPeakMiB,Runtime,OS,PostgreSQL,SqlServer,MigrationId
