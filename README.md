@@ -1,207 +1,137 @@
-﻿# MIGRATOR
+# MIGRATOR
 
-A .NET 10 command-line utility for PostgreSQL to SQL Server migration. Discover a table, preview and apply its schema, start or resume a checkpointed transfer, then verify the data independently.
+I built MIGRATOR to move a table from PostgreSQL to SQL Server, pick up after an interruption, and check every value at the destination. It's a C# command-line application built on .NET 10, Npgsql and Microsoft.Data.SqlClient.
 
-## Run in PowerShell
+## Why I built it
 
-Open `MIGRATOR.slnx` in Visual Studio or run these commands from the solution directory with a .NET 10 SDK and access to NuGet.
+Suppose SQL Server commits a batch of 5,000 rows and the connection drops before the client hears back. Should the next run send those rows again?
+
+That question gets at what I wanted to explore. A migration has to keep track of what reached the destination, stay within a practical memory budget and preserve the meaning of values across two database engines. Even a transfer that finishes with the right row count can get the data wrong.
+
+## What it does
+
+| Stage | What happens |
+| --- | --- |
+| Discover | Read PostgreSQL catalogs to identify tables, column types, primary keys, permissions and unsupported features. |
+| Translate | Preview the SQL Server definition and its conversion warnings. A separate `apply` command creates the table. |
+| Transfer | Read rows in primary key order and send bounded batches to SQL Server with `SqlBulkCopy`. |
+| Recover | Commit each batch with its checkpoint. After an interruption, `resume` reads the last committed key from SQL Server. |
+| Verify | Read both tables in order and report missing keys, unexpected keys and individual field differences. |
+
+## How it works
+
+```mermaid
+flowchart TD
+    PG[(PostgreSQL)] -->|Catalog| Plan[Discover and translate]
+    Plan -->|Preview DDL| Review[Review schema and warnings]
+    Plan -->|Apply| Table[SQL Server table]
+    PG -->|Ordered rows| Batch[Stream into a bounded batch]
+    Table -->|Validate destination| Batch
+    Batch -->|Nonempty| Copy[SqlBulkCopy]
+    subgraph Tx[One SQL Server transaction per batch]
+        Copy --> Update[Advance checkpoint]
+        Update --> Commit[Commit rows and checkpoint]
+    end
+    Commit -->|Next batch| Batch
+    Batch -->|End of input| Done[Record completion separately]
+    Done -->|Required for verification| Verify[Compare ordered rows]
+    PG -->|Source values| Verify
+    Table -->|Destination values| Verify
+```
+
+### Where to restart
+
+I use a single ordered PostgreSQL reader and reuse a typed `DataTable` for each batch. That keeps the number of rows in memory independent of the total table size. A batch of long text values can still be large, so the row limit is configurable.
+
+The recovery decision belongs in SQL Server. If the rows committed first and the checkpoint update failed, a retry could insert duplicates. Reversing those steps could skip rows. I put both writes in **the same SQL Server transaction**.
+
+After a lost acknowledgement, `resume` reads the durable checkpoint. If the last committed key is 42, the source query asks for keys greater than 42 in ascending order. It works even if the next key is 90. A separate completion transaction covers the case where the last batch committed but the process stopped before recording completion.
+
+### What counts as equal
+
+Two tables can each have a million rows and disagree on a single key. The verifier walks both ordered streams together. For shared keys it compares every field using the same source conversions as the transfer. It finishes counting differences even after reaching the display limit.
+
+Some of the most interesting differences are in the types. A PostgreSQL `NUMERIC` can exceed the precision of a .NET `decimal`. I use an exact fixed-point projection and `SqlDecimal` for supported values up to 38 digits. A `TIMESTAMP` keeps its wall-clock time, while a `TIMESTAMPTZ` represents an instant and transfers as UTC. Verification can detect a one-microsecond difference.
+
+The [architecture notes](docs/ARCHITECTURE.md) cover the type mappings, checkpoint fields, schema fingerprint and recovery rules.
+
+## Performance
+
+I benchmarked synthetic orders locally using PostgreSQL 18.4 and SQL Server LocalDB. Each configuration had a separate warm-up and three measured runs, each with a fresh destination database. All 27 measured transfers passed verification.
+
+**One million rows, median of three runs per batch size**
+
+| Batch size | Transfer | Rows/s | Transfer peak | Verification | Verification peak |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | 20.52 s | 48,743 | 67.3 MiB | 5.87 s | 65.6 MiB |
+| 1,000 | 16.73 s | 59,778 | 72.4 MiB | 5.90 s | 65.5 MiB |
+| 5,000 | 13.63 s | 73,366 | 71.6 MiB | 5.77 s | 65.5 MiB |
+
+The largest batch was fastest in this workload. What interested me more was how little the memory figures changed as the table grew. At 5,000 rows per batch, the median peak working set was **72.6 MiB for 100,000 rows** and **71.6 MiB for 1,000,000**. That is consistent with keeping one batch in memory.
+
+Times include CLI startup. Memory figures cover only the MIGRATOR process and exclude both database servers. Row width, storage and network conditions can change these results considerably.
+
+[See all nine configurations and timing ranges](benchmarks/REPORT.md) · [Reproduce the benchmark](benchmarks/README.md)
+
+## Testing
+
+With PostgreSQL and SQL Server test connections configured, **115 automated tests passed, with 0 failures and 0 skipped**.
+
+I tested the transaction boundary by forcing SQL Server to reject a checkpoint update after bulk insertion. The test checks that the failing batch disappears while earlier commits survive. Other [recovery tests](tests/Migrator.Tests/RecoveryIntegrationTests.cs) interrupt a transfer between batches and simulate a lost acknowledgement after a real commit. These use deterministic hooks and cancellation. They don't kill the operating system process.
+
+The [verification tests](tests/Migrator.Tests/VerificationIntegrationTests.cs) change the last digit of a 38-digit number, remove and insert keys, and check Unicode text and timestamp precision. They also compare snapshots of the destination and checkpoint before and after verification to check that both stay unchanged.
+
+## Getting started
+
+From the repository root, use the .NET 10 SDK and PowerShell. The [test setup](docs/CLI.md#running-the-test-suite) explains how to enable the database tests. Without their separate test connections, those tests are skipped.
 
 ```powershell
 dotnet restore MIGRATOR.slnx
 dotnet build MIGRATOR.slnx --no-restore
 dotnet test MIGRATOR.slnx --no-build
-dotnet run --project src/Migrator --no-build -- --help
 ```
 
-Replace the sample names with existing databases. Configure authentication locally. The example assumes PostgreSQL credentials are available through a password file and uses Windows authentication for SQL Server LocalDB. Keep secrets out of source control and shell history.
+Use existing databases and replace the example names below. This local example uses a PostgreSQL password file and Windows authentication for LocalDB. Keep credentials out of the repository. Use a trusted certificate for remote SQL Server connections.
 
 ```powershell
 $env:MIGRATOR_POSTGRES = 'Host=localhost;Port=5432;Database=source_db;Username=migrator'
 $env:MIGRATOR_SQLSERVER = 'Server=(localdb)\MSSQLLocalDB;Database=destination_db;Integrated Security=True;Encrypt=True;TrustServerCertificate=True'
 
 dotnet run --project src/Migrator -- check
-dotnet run --project src/Migrator -- discover
 dotnet run --project src/Migrator -- discover public
-```
-
-The certificate trust override is for local development only. Use a trusted certificate for a remote SQL Server.
-
-- `check` runs `SELECT 1` on PostgreSQL and then SQL Server. It stops at the first error and does not check write permissions.
-- `discover [schema]` needs only PostgreSQL. The optional schema is an exact, case-sensitive value. Discovery reports missing schema `USAGE` and table-level `SELECT` separately for tables visible in the catalog.
-- Except for `verify` (below), exit codes are 0 for success, 1 for an unsupported or missing table or database failure, 2 for invalid arguments or missing settings, and 130 for cancellation.
-
-## Preview and apply
-
-Use separate, case-sensitive source schema and table arguments. The optional last argument is an existing destination schema (default `dbo`). The destination table keeps the source name.
-
-```powershell
 dotnet run --project src/Migrator -- preview public customers
-dotnet run --project src/Migrator -- preview public customers reporting
-# Run only after reviewing the preview and confirming MIGRATOR_SQLSERVER.
-dotnet run --project src/Migrator -- apply public customers reporting
 ```
 
-Preview only connects to PostgreSQL. It writes DDL to standard output and diagnostics to standard error. Unsupported plans have no DDL. Apply independently rediscovers and translates the table, so keep the source schema stable between commands. Apply does not execute saved SQL files.
-
-Specify a user database explicitly in `MIGRATOR_SQLSERVER`. The login needs CREATE TABLE and access to the target schema, including ALTER on that schema. Apply checks for conflicts and executes a single CREATE TABLE inside a SQL Server transaction. It never drops, truncates, reuses or replaces a table. A concurrent conflicting CREATE also fails. If the connection breaks during commit, inspect the destination before retrying.
-
-## Start and resume
-
-**Freeze the PostgreSQL source data and schema before initialization and keep them frozen across interruptions.** Give one MIGRATOR process exclusive ownership of the destination table and migration metadata until completion. Stop the previous process before resuming. These are operating assumptions. MIGRATOR cannot prove immutability or enforce exclusive ownership and does not coordinate concurrent workers.
-
-Use the two application connection strings above. The SQL Server destination must be an explicitly named user database with an existing compatible table. Use `apply` first if needed. Only `init` installs metadata. It requires an empty application table and no checkpoint for that destination. It registers a starting boundary and immediately begins copying. The old untracked `transfer` command exits with a usage error.
+Review the DDL and warnings. For this example, `public.customers` must be supported and `dbo.customers` must be absent before `apply`. **Freeze the source and keep the destination exclusive through verification**, including any downtime.
 
 ```powershell
-# Start once, with the default dbo destination schema.
-dotnet run --project src/Migrator -- init public customers --batch-size 500
+dotnet run --project src/Migrator -- apply public customers
+dotnet run --project src/Migrator -- init public customers --batch-size 1000
+```
 
-# After interruption, use the same endpoints and tables. Changing batch size is safe.
+`init` registers the empty table and starts copying immediately. If the transfer is interrupted, stop the previous process and resume the registered migration.
+
+```powershell
 dotnet run --project src/Migrator -- resume public customers --batch-size 1000
 ```
 
-For an existing table under a different destination schema, use the same schema argument on both commands.
+Once the transfer is complete, run the independent read-only comparison.
 
 ```powershell
-dotnet run --project src/Migrator -- init public customers reporting
-dotnet run --project src/Migrator -- resume public customers reporting --batch-size 250
-```
-
-The SQL Server account needs metadata visibility, application SELECT and INSERT, and permissions for constrained bulk copy. Initial installation also requires CREATE SCHEMA and CREATE TABLE, plus rights to create objects in the new schema. Allow SELECT on the metadata tables and INSERT and UPDATE on the checkpoint table. The initial installation inserts the version record. MIGRATOR rejects databases with forced delayed durability.
-
-### Persistent boundary
-
-The first successful initialization transaction creates `migrator_meta` if absent, installs both tables and inserts the first active checkpoint. An existing schema must have a compatible definition. There is no automatic upgrade, adoption, deletion or reset.
-
-`migrator_meta.schema_version` holds a singleton row with `singleton = 1` and `version_number = 1`. This storage version is independent of the conversion contract version. `migrator_meta.checkpoints` stores one current boundary per destination, including completed migrations.
-
-| Field | Purpose and invariant |
-|---|---|
-| `migration_id` | SHA-256 identity of the source and destination route, stored as 64 hexadecimal characters. Primary key. |
-| `source_schema`, `source_table` | Exact source names. The table name is preserved on the destination. |
-| `destination_schema`, `destination_table` | Exact SQL Server names, unique as a pair in this database. |
-| `destination_object_id` | SQL Server object ID at registration. Resume and updates check it against the current table. |
-| `fingerprint` | SHA-256 digest of the route and schema/conversion contract. A mismatch stops resume. |
-| `last_key` | Greatest INTEGER key committed by this migration. NULL means no data batches. Negative keys and zero are ordinary keys. |
-| `committed_rows`, `committed_batches` | Cumulative BIGINT counters. Both start at zero and advance only for nonempty batches. |
-| `state` | `active` means resumable, including an interrupted run. `completed` is the durable completion flag. |
-| `updated_utc` | Server UTC timestamp of registration, the latest advance or completion. It is informational and never used to order rows. |
-
-The route uses the PostgreSQL host, port, database and qualified table, plus SQL Server data source, database and qualified table. Keep endpoint spelling stable. An alias change can cause identity rejection. The digest does not authenticate servers or detect a database restored under the same name. No passwords or complete connection strings are stored.
-
-Fingerprint input uses length-prefixed UTF-8 strings, fixed-width little-endian integers and boolean flags in a fixed order. It includes the route ID, conversion version, column count and ordered column names, PostgreSQL type schemas, internal names, raw modifiers, nullability, key positions, canonical destination types and destination nullability. Bump the conversion version when changing conversion or ordering semantics. Credentials, batch size, display strings, PostgreSQL type OIDs, warnings and data values are excluded. The fingerprint cannot detect changed source rows.
-
-### Transactions and recovery
-
-1. Both commands rediscover and translate the source, then validate destination column names, types, lengths, precision, scale, nullability and key positions. Physical column order may differ. Only initialization checks emptiness. Resume requires the stored identity, fingerprint and object ID to match.
-2. One ordered PostgreSQL query reads from the beginning if `last_key` is NULL. Otherwise a typed integer parameter restricts the query to `WHERE key > $1 ORDER BY key ASC`. No OFFSET or client-side replay is used.
-3. MIGRATOR converts a full batch before opening its SQL Server transaction. The bulk copy preserves nulls and checks constraints. A guarded UPDATE then advances the prior active boundary in **the same transaction**. The old key and counters must still match. Failure before commit discards the uncommitted transaction. Earlier commits remain.
-4. In-memory counts advance only after commit acknowledgement. At EOF a separate guarded transaction marks completion without incrementing either counter. This covers empty sources and a crash between the final data commit and completion. A completed resume validates metadata and returns without executing the source data query.
-5. After cancellation, crash or an unknown commit outcome, use `resume`. It reads SQL Server's durable boundary before selecting rows. If the commit succeeded, it skips that batch. Otherwise the batch remains eligible. No automatic retry occurs. If initialization itself was uncertain and no registration exists, confirm the original destination is still empty and the correct database is selected before running `init` again. Never initialize over existing data.
-
-The CLI prints the migration ID, starting key and counts, newly confirmed rows and batches, cumulative confirmed state, time and throughput. During an ambiguous commit the last confirmed totals can lag SQL Server. Completion records successful traversal and commits, without a content verification pass.
-
-The default batch size is 1,000 rows, configurable from 1 through 100,000. One typed DataTable is reused. The row limit is not a byte limit. Large text fields, wide tables and provider buffers can consume substantial memory. Reduce the batch size for large rows.
-
-Values are checked as each batch is read. Oversized UTF-16 strings, non-finite or out-of-range dates and timestamps, NaN and inexact decimals stop the migration. TIMESTAMP keeps wall-clock time. TIMESTAMPTZ becomes UTC with offset +00:00. NUMERIC uses an exact PostgreSQL text projection and SqlDecimal to retain up to 38 digits.
-
-## Verify a completed transfer
-
-Keep the PostgreSQL source frozen and the destination exclusive from initialization until verification finishes. These are operator guarantees. The two readers have no shared snapshot, and a schema fingerprint cannot detect edits to source values.
-
-Use the same endpoints and schema names as the migration. Choose the command matching your destination.
-
-```powershell
-dotnet run --project src/Migrator -- verify public customers
-dotnet run --project src/Migrator -- verify public customers reporting --max-errors 20
+dotnet run --project src/Migrator -- verify public customers --max-errors 20
 $LASTEXITCODE
 ```
 
-`verify` rediscovers and translates the source, validates the destination columns and key, then requires compatible metadata, the original migration ID, fingerprint, destination object ID and a completed checkpoint. Finish an active migration with `resume`. Verification only reads data. It never creates metadata or updates the checkpoint. The completed state records transfer completion alone. Save the console report separately if you need a verification record.
+Verification returns `0` for a match, `1` for differences, `2` for invalid arguments or an incomplete scan, and `130` for cancellation. The [CLI guide](docs/CLI.md) covers permissions, custom destination schemas and recovery after an uncertain commit.
 
-Both queries project columns by name in the same order and sort by the integer primary key. A merge counts missing and unexpected rows, then compares every field for each shared key. Matched keys include rows with differing values. The scan continues beyond the detail limit.
+## Limitations and future improvements
 
-- NULL matches only NULL. Integers, booleans and UUIDs compare as exact typed values.
-- VARCHAR and TEXT compare ordinally, including case, trailing spaces and Unicode normalization differences, independent of SQL collation.
-- NUMERIC uses the transfer conversion and SQL Server's `GetSqlDecimal`. Numeric equality accommodates different scales and preserves all 38 digits.
-- DATE compares calendar dates at midnight. TIMESTAMP compares wall-clock ticks and TIMESTAMPTZ compares UTC ticks, so different offsets for the same instant match. A single microsecond (10 ticks) matters. Unrepresentable source values stop verification.
+I kept the first version to one process, one worker and one table per invocation. It requires a single non-null PostgreSQL `INTEGER` primary key. There is no change capture, live synchronization or distributed coordination. The operator must keep the source stable. A schema fingerprint cannot detect edits to row values.
 
-The client makes one pass per table and retains the current rows, provider buffers and bounded detail previews. Wide rows and large strings still require memory. Database engines may sort internally. `--max-errors` accepts 0 through 1000 and defaults to 20. Text previews show up to 96 UTF-16 units, JSON escaped. Comparisons use full values. Treat diagnostics as sensitive and use 0 to suppress row details.
+Discovery can describe more than the translator accepts. For example, it recognizes partitioned tables and composite keys, but translation rejects them. Defaults, identity columns, foreign keys and secondary indexes are also outside the [supported definitions](docs/ARCHITECTURE.md#supported-definitions).
 
-| Exit | Meaning |
-| --- | --- |
-| 0 | Passed. Both streams ended, all keys matched and all values agreed. |
-| 1 | Failed. Comparison finished with differences. |
-| 2 | Invalid arguments, missing settings or incomplete verification. Any reported counts are partial. |
-| 130 | Cancelled. Rerun verification from the beginning. |
+One extension I'd explore is composite keys. That would mean defining the same ordering for the source query, the stored checkpoint and the verification merge, including cases where many rows share the first key component.
 
-## Supported definitions
+## What I learned
 
-| PostgreSQL | SQL Server |
-|---|---|
-| smallint, integer, bigint | SMALLINT, INT, BIGINT |
-| boolean, uuid | BIT, UNIQUEIDENTIFIER |
-| varchar(n) | NVARCHAR(n) through 4000, NVARCHAR(MAX) above 4000 |
-| text | NVARCHAR(MAX) |
-| date | DATE |
-| timestamp without time zone | DATETIME2(6) |
-| timestamp with time zone | DATETIMEOFFSET(6) |
-| numeric(p,s) | DECIMAL(p,s) for 1 ≤ p ≤ 38 and 0 ≤ s ≤ p |
-
-Nullability and the single non-null integer primary key are preserved. The destination assigns the key constraint name. SQL Server identifiers are bracket-quoted, with embedded closing brackets doubled. Validation rejects temporary table names, control characters, trailing whitespace, identifiers over 128 UTF-16 units, case-insensitive duplicate columns, more than 1024 columns and excessive minimum row sizes. Destination collation and final physical limits are checked by SQL Server at execution.
-
-Schema previews do not check individual values. NVARCHAR counts UTF-16 units, so supplementary characters can consume two units. MAX relaxes the original length limit. String comparisons use the destination collation. Dates must be finite and in years 0001–9999. PostgreSQL does not retain the original TIMESTAMPTZ offset. Lower timestamp precisions widen to six places. DECIMAL has no NaN.
-
-Unsupported cases include missing or composite keys, other key types, domains, arrays, unbounded varchar or numeric, negative scales, partitions, inheritance, inaccessible tables, unlogged tables, row-level security, rules, triggers, secondary indexes, additional constraints, deferrable keys, included columns, custom column collations, defaults (including serial), identity and generated columns. Discovery targets PostgreSQL 12+ catalogs. The PostgreSQL test uses negative numeric scales and needs PostgreSQL 15+. Grants, ownership, comments and physical storage settings are outside the table definition scope.
-
-## Discovery scope
-
-Discovery labels ordinary tables, partitioned parents, partition children and children that are themselves partitioned. These are metadata only. System schemas and `migrator_meta` are always excluded, even when requested explicitly. Views, foreign tables and dropped columns are omitted.
-
-The inaccessible count uses a conservative requirement of schema `USAGE` and table-level `SELECT`. It does not evaluate column-only grants or row-level security. Zero results means no matching catalog entries in scope. An empty, missing or excluded schema can produce the same result. The query requires read access to the PostgreSQL catalogs.
-
-Columns retain declaration order, nullability and one-based primary key positions. Each type carries its database-local OID, schema, internal name, raw column modifier (`atttypmod`) and display name. The modifier is type-specific. For example, `varchar(40)` has modifier 44. Key checks use the qualified type identity `pg_catalog.int4`.
-
-The discovery key diagnostic is advisory. Use preview to validate the complete supported definition.
-
-## PostgreSQL integration test
-
-The default test run executes the in-memory cases and reports the PostgreSQL test as skipped unless `MIGRATOR_TEST_POSTGRES` is set. Use a dedicated test server and a role with `CREATEDB`. The example assumes a local password file.
-
-```powershell
-$env:MIGRATOR_TEST_POSTGRES = 'Host=localhost;Database=postgres;Username=migrator_test'
-dotnet test MIGRATOR.slnx --logger "console;verbosity=normal"
-```
-
-The test uses this connection to create a uniquely named database from `template0`. It creates fixtures and calls `Databases.DiscoverAsync` inside that new database, then drops the database in a `finally` block. A forced process termination can leave a `migrator_test_<guid>` database behind. The test never falls back to `MIGRATOR_POSTGRES`. Use the CLI `check` command separately to verify SQL Server connectivity.
-
-## SQL Server integration test
-
-Set a separate test connection with CREATE DATABASE rights. The test uses master to create a uniquely named database, verifies that translation alone creates nothing, applies DDL, checks catalog metadata and verifies that a second apply leaves a sentinel row intact. It drops only the database it created in a `finally` block. Pooling is disabled. Forced termination can leave the test database behind.
-
-```powershell
-$env:MIGRATOR_TEST_SQLSERVER = 'Server=(localdb)\MSSQLLocalDB;Database=master;Integrated Security=True;Encrypt=True;TrustServerCertificate=True'
-dotnet test MIGRATOR.slnx --filter 'Category=Integration'
-dotnet test MIGRATOR.slnx --filter 'Category!=Integration'
-```
-
-## Cross-database tests
-
-Set both test variables from the examples above in the same PowerShell session. The transfer tests use fresh, uniquely named databases on each server. They check ordered batches, typed values, nulls, empty and incompatible targets, and a CHECK constraint failure in the second batch. The PostgreSQL reader tests also run independently of SQL Server.
-
-```powershell
-dotnet test MIGRATOR.slnx --filter 'FullyQualifiedName~TransferIntegrationTests' --logger 'console;verbosity=normal'
-```
-
-The recovery tests use the same disposable databases. They simulate cancellation after real commits, a SQL constraint that rejects a checkpoint update, and a lost reply after a real commit. The test-only hooks do not require network disruption or terminating the test process.
-
-```powershell
-dotnet test MIGRATOR.slnx --filter 'FullyQualifiedName~RecoveryIntegrationTests' --logger 'console;verbosity=normal'
-```
-
-The verification suite includes two PostgreSQL reader tests with an in-memory destination. With both test connections configured, it also performs actual migrations and checks matching data, deliberate corruption, missing and extra keys, bounded details, empty tables, checkpoint and schema rejection, and read-only behavior in disposable databases.
-
-```powershell
-dotnet test MIGRATOR.slnx --filter 'FullyQualifiedName~VerificationIntegrationTests' --logger 'console;verbosity=normal'
-```
-
-Integration tests report a skip when a required test connection is absent. A configured connection that fails to open fails its test.
+The distinction I take away from this project is between reading a row, committing it and proving it arrived intact. Streaming controls how much data the client holds. The transaction tells the next process where it can safely restart. Verification still needs a precise definition of equality for each type, right down to a decimal digit or a microsecond.
